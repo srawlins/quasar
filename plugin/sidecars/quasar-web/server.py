@@ -1064,10 +1064,11 @@ def get_live_agent_status(session: Optional[Dict[str, Any]], all_sessions: List[
     if not ACTIVE_AGENT_JOB.get("active") and ACTIVE_AGENT_JOB.get("completedAt"):
         comp_at = float(ACTIVE_AGENT_JOB["completedAt"])
         cli_err = str(ACTIVE_AGENT_JOB.get("cliError") or "").strip()
-        if cli_err and (now - comp_at) <= 30.0:
+        if cli_err and not ACTIVE_AGENT_JOB.get("errorDismissed"):
             return {
                 "active": False,
                 "completedJustNow": True,
+                "completedAt": comp_at,
                 "error": cli_err,
                 "title": ACTIVE_AGENT_JOB.get("title") or "Quasar Agent Task",
                 "stage": "⚠️ Quasar Agent could not complete this run",
@@ -1079,6 +1080,7 @@ def get_live_agent_status(session: Optional[Dict[str, Any]], all_sessions: List[
             return {
                 "active": False,
                 "completedJustNow": True,
+                "completedAt": comp_at,
                 "title": ACTIVE_AGENT_JOB.get("title") or "Quasar Agent Task",
                 "stage": "✅ Agent finished — Review updated!",
                 "detail": "The latest review changes have been loaded.",
@@ -1217,6 +1219,7 @@ def get_live_agent_status(session: Optional[Dict[str, Any]], all_sessions: List[
                         reply_txt = " ".join(str(last_step.get("content") or "").split())[:240]
                         ACTIVE_AGENT_JOB["active"] = False
                         ACTIVE_AGENT_JOB["completedAt"] = now
+                        ACTIVE_AGENT_JOB["errorDismissed"] = False
                         ACTIVE_AGENT_JOB["cliError"] = (
                             reply_txt
                             or "Agent turn ended in Antigravity IDE without updating the review session."
@@ -1225,6 +1228,7 @@ def get_live_agent_status(session: Optional[Dict[str, Any]], all_sessions: List[
                         return {
                             "active": False,
                             "completedJustNow": True,
+                            "completedAt": now,
                             "error": ACTIVE_AGENT_JOB["cliError"],
                             "title": ACTIVE_AGENT_JOB.get("title") or "Quasar Agent Task",
                             "stage": "⚠️ Agent turn ended without updating review",
@@ -1754,6 +1758,9 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     const SIDECAR_TOKEN = URL_PARAMS.get('token') || '';
     const CONVERSATION_ID = URL_PARAMS.get('conversationId') || (window.sidecar && window.sidecar.conversationId) || '';
     let OPTIMISTIC_AGENT_JOB = null;
+    let TOAST_TIMER = null;
+    let DISMISSED_ERROR_KEY = null;
+    let CURRENT_ERROR_KEY = null;
     let TRACKED_FIX_SESSION_ID = null;
     const TRACKED_FIXING_IDS = new Set();
     const KNOWN_FIXED_IDS = new Set();
@@ -1805,6 +1812,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     }
 
     function startOptimisticAgentBanner(title, stage, detail) {
+      DISMISSED_ERROR_KEY = null;
+      CURRENT_ERROR_KEY = null;
       OPTIMISTIC_AGENT_JOB = {
         active: true,
         title: title || 'Quasar Agent Working...',
@@ -1814,6 +1823,27 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         startedAt: Date.now() / 1000,
       };
       renderAgentActivityBanner();
+    }
+
+    async function dismissAgentError() {
+      DISMISSED_ERROR_KEY = CURRENT_ERROR_KEY || '__dismissed__';
+      OPTIMISTIC_AGENT_JOB = null;
+      if (STATE?.agentStatus) {
+        STATE.agentStatus.completedJustNow = false;
+        STATE.agentStatus.error = '';
+      }
+      const banner = document.getElementById('agentActivityBanner');
+      const pill = document.getElementById('agentPill');
+      if (banner) {
+        banner.className = 'hidden';
+        banner.innerHTML = '';
+      }
+      if (pill) pill.className = 'hidden';
+      try {
+        await apiCall('/api/dismiss-agent-error', 'POST', {});
+      } catch (e) {
+        // Local dismissal already cleared the banner if the sidecar is unreachable.
+      }
     }
 
     function renderAgentActivityBanner() {
@@ -1826,6 +1856,10 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       if (srv.active || srv.completedJustNow) {
         status = srv;
         if (srv.completedJustNow) OPTIMISTIC_AGENT_JOB = null;
+        if (srv.active) {
+          DISMISSED_ERROR_KEY = null;
+          CURRENT_ERROR_KEY = null;
+        }
       } else if (OPTIMISTIC_AGENT_JOB && (Date.now() / 1000 - OPTIMISTIC_AGENT_JOB.startedAt) < 25) {
         const el = Math.floor(Date.now() / 1000 - OPTIMISTIC_AGENT_JOB.startedAt);
         status = { ...OPTIMISTIC_AGENT_JOB, elapsedSeconds: el, percent: Math.min(40, 18 + el) };
@@ -1841,6 +1875,33 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       }
 
       if (status.completedJustNow) {
+        if (status.error) {
+          const errKey = `${status.completedAt || ''}:${status.error}`;
+          CURRENT_ERROR_KEY = errKey;
+          if (DISMISSED_ERROR_KEY && DISMISSED_ERROR_KEY === errKey) {
+            banner.className = 'hidden';
+            banner.innerHTML = '';
+            if (pill) pill.className = 'hidden';
+            return;
+          }
+          if (pill) {
+            pill.className = 'q-badge border-red-500/60 bg-red-500/15 text-red-300';
+            pill.innerHTML = '⚠️ Review Interrupted';
+          }
+          banner.className = 'max-w-7xl w-full mx-auto px-4 pt-3';
+          banner.innerHTML = `
+            <div class="rounded-lg border border-red-500/60 bg-red-950/35 px-4 py-3 flex items-center justify-between text-xs gap-3">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <span class="text-base shrink-0">⚠️</span>
+                <div class="min-w-0">
+                  <div class="font-bold text-red-300">${esc(status.stage || 'Quasar Agent could not complete this run')}</div>
+                  <div class="text-red-200/85 break-words">${esc(status.error || status.detail || '')}</div>
+                </div>
+              </div>
+              <button class="q-btn shrink-0" onclick="dismissAgentError()">Dismiss</button>
+            </div>`;
+          return;
+        }
         if (pill) {
           pill.className = 'q-badge border-emerald-500/60 bg-emerald-500/15 text-emerald-300';
           pill.innerHTML = '✅ Review Updated';
@@ -1855,7 +1916,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
                 <div class="text-[var(--q-muted)]">${esc(status.title || '')} completed in ${formatElapsed(status.elapsedSeconds || 0)}</div>
               </div>
             </div>
-            <button class="q-btn" onclick="OPTIMISTIC_AGENT_JOB=null; document.getElementById('agentActivityBanner').className='hidden';">Dismiss</button>
+            <button class="q-btn" onclick="OPTIMISTIC_AGENT_JOB=null; document.getElementById('agentActivityBanner').className='hidden'; document.getElementById('agentPill').className='hidden';">Dismiss</button>
           </div>`;
         return;
       }
@@ -1906,13 +1967,36 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       API_BASE = 'http://127.0.0.1:49341';
     }
 
-    function showToast(msg, isError = false) {
+    function dismissToast() {
+      if (TOAST_TIMER) {
+        clearTimeout(TOAST_TIMER);
+        TOAST_TIMER = null;
+      }
       const el = document.getElementById('toastBanner');
-      el.textContent = msg;
-      el.className = `fixed bottom-4 right-4 z-50 max-w-md px-4 py-2.5 rounded-lg border text-xs shadow-xl ${
+      if (el) {
+        el.className = 'hidden';
+        el.innerHTML = '';
+      }
+    }
+
+    function showToast(msg, isError = false) {
+      if (TOAST_TIMER) {
+        clearTimeout(TOAST_TIMER);
+        TOAST_TIMER = null;
+      }
+      const el = document.getElementById('toastBanner');
+      el.className = `fixed bottom-4 right-4 z-50 max-w-md px-4 py-2.5 rounded-lg border text-xs shadow-xl flex items-start justify-between gap-3 ${
         isError ? 'border-red-500/60 bg-red-950/90 text-red-200' : 'border-blue-500/60 bg-[#161b22] text-blue-200'
       }`;
-      setTimeout(() => { el.className = 'hidden'; }, 4200);
+      if (isError) {
+        el.innerHTML = `<span class="break-words">${esc(msg)}</span><button class="q-btn shrink-0" onclick="dismissToast()">Dismiss</button>`;
+        return;
+      }
+      el.textContent = msg;
+      TOAST_TIMER = setTimeout(() => {
+        TOAST_TIMER = null;
+        el.className = 'hidden';
+      }, 4200);
     }
 
     async function apiCall(path, method = 'GET', body = null) {
@@ -2515,10 +2599,27 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           </div>`
         : '';
 
+      const isJobRunning = Boolean(STATE?.agentStatus?.active || OPTIMISTIC_AGENT_JOB);
+      const incompleteGuideHtml = (
+        !session.commentsOnly
+        && session.analysisStatus
+        && session.analysisStatus !== 'ready'
+        && session.analysisStatus !== 'quarantined'
+        && !isJobRunning
+      ) ? `
+        <div class="q-card p-3 border border-amber-500/60 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div>
+            <div class="font-bold text-amber-300">⚠️ Incomplete Study Guide (Diff Skeleton Only — <code>${esc(session.analysisStatus)}</code>)</div>
+            <div class="text-[var(--q-muted)]">These chapters show raw changed-file placeholders because Phase 3 CliffsNotes synthesis did not complete. Check any error banner above or <code>~/.gemini/quasar/last_cli_run.log</code>.</div>
+          </div>
+          <button class="q-btn" onclick="openNewReviewModal()">🔄 New / Retry Review</button>
+        </div>` : '';
+
       return `
         ${tutorialHtml}
         ${sgHtml}
         ${staleHtml}
+        ${incompleteGuideHtml}
         <div class="q-card p-4 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -2581,11 +2682,14 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           <div id="mermaidContainer" class="mermaid-box overflow-x-auto p-2 bg-black/20 rounded border border-[var(--q-border)]"></div>
         </div>` : '';
 
-      const chaptersHtml = chapters.length ? chapters.map((ch, idx) => `
+      const chaptersHtml = chapters.length ? chapters.map((ch, idx) => {
+        const rawChTitle = String(ch.title || '');
+        const chHeading = /^chapter\s+\d+\s*:/i.test(rawChTitle) ? rawChTitle : `Chapter ${idx + 1}: ${rawChTitle}`;
+        return `
         <div class="q-card p-4 space-y-3">
           <div class="flex items-center justify-between">
             <div>
-              <div class="text-sm font-bold">Chapter ${idx + 1}: ${esc(ch.title || '')}</div>
+              <div class="text-sm font-bold">${esc(chHeading)}</div>
               ${ch.summary ? `<div class="text-xs text-[var(--q-muted)]">${esc(ch.summary)}</div>` : ''}
             </div>
           </div>
@@ -2617,7 +2721,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
             `).join('')}
           </div>
         </div>
-      `).join('') : `<div class="q-card p-4 text-xs text-[var(--q-muted)]">${session.commentsOnly ? 'Comments-Only mode enabled — study guide and reading tour were skipped.' : 'No reading tour chapters in this session.'}</div>`;
+      `; }).join('') : `<div class="q-card p-4 text-xs text-[var(--q-muted)]">${session.commentsOnly ? 'Comments-Only mode enabled — study guide and reading tour were skipped.' : 'No reading tour chapters in this session.'}</div>`;
 
       const topFindingsHtml = activeThreads.length ? `
         <div class="q-card p-4 space-y-3">
@@ -4893,6 +4997,12 @@ class QuasarWebHandler(BaseHTTPRequestHandler):
                 self._send_json(200 if res.get("ok") else 400, res)
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if pathname == "/api/dismiss-agent-error":
+            ACTIVE_AGENT_JOB["errorDismissed"] = True
+            ACTIVE_AGENT_JOB["cliError"] = ""
+            self._send_json(200, {"ok": True})
             return
 
         self._send_json(404, {"ok": False, "error": "Unknown endpoint"})
