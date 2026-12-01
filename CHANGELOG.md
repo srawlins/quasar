@@ -2,7 +2,7 @@
 
 All notable changes to **Quasar** are documented in this file.
 
-## [NEXT]
+## [1.8.1] - 2026-11-30
 
 ### Changed
 - **60-Minute Default Review Timeout & Settings Selector (`reviewTimeoutMinutes`)**:
