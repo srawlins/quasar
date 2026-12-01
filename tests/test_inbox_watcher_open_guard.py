@@ -255,6 +255,59 @@ class TestInboxWatcherOpenGuard(unittest.TestCase):
             self.assertEqual(state["items"][item_id]["analyzedFingerprint"], "newsha999")
             self.assertFalse(state["items"][item_id]["updatedSinceLastReview"])
 
+    def test_sync_github_queue_401_falls_back_to_env_token_and_surfaces_auth_error_kind(self) -> None:
+        import urllib.error
+
+        # 1. When no fallback token exists, 401 records lastSyncErrorKind == "github_auth_401"
+        state_fail = {"items": {}, "githubLogin": "octocat"}
+        err_401 = urllib.error.HTTPError(
+            url="https://api.github.com/search/issues",
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,
+            fp=None,
+        )
+        with mock.patch.object(inbox_watcher, "get_github_token", return_value="ghp_expired"), \
+             mock.patch.object(inbox_watcher, "_get_fallback_github_token", return_value=None), \
+             mock.patch.object(inbox_watcher, "resolve_github_login", return_value="octocat"), \
+             mock.patch.object(inbox_watcher, "_gh_api_get", side_effect=err_401), \
+             mock.patch.object(inbox_watcher, "save_inbox_state"), \
+             mock.patch.object(inbox_watcher, "_flush_etag_cache"):
+            res = inbox_watcher.sync_github_queue(
+                settings={"watchReviewRequested": True},
+                state=state_fail,
+            )
+        self.assertFalse(res["ok"])
+        self.assertEqual(state_fail.get("lastSyncErrorKind"), "github_auth_401")
+        self.assertIn("401", state_fail.get("lastSyncError") or "")
+        self.assertIn("token", (state_fail.get("lastSyncError") or "").lower())
+
+        # 2. When a fallback token works, sync retries automatically and succeeds
+        state_ok = {"items": {}, "githubLogin": "octocat"}
+        seen_tokens = []
+
+        def fake_gh_get(path: str, tok: str, **kwargs):
+            seen_tokens.append(tok)
+            if tok == "ghp_expired":
+                raise err_401
+            return {"items": []}
+
+        with mock.patch.object(inbox_watcher, "get_github_token", return_value="ghp_expired"), \
+             mock.patch.object(inbox_watcher, "_get_fallback_github_token", return_value="ghp_fresh"), \
+             mock.patch.object(inbox_watcher, "resolve_github_login", return_value="octocat"), \
+             mock.patch.object(inbox_watcher, "_gh_api_get", side_effect=fake_gh_get), \
+             mock.patch.object(inbox_watcher, "save_inbox_state"), \
+             mock.patch.object(inbox_watcher, "_flush_etag_cache"):
+            res2 = inbox_watcher.sync_github_queue(
+                settings={"watchReviewRequested": True},
+                state=state_ok,
+            )
+        self.assertTrue(res2["ok"])
+        self.assertEqual(state_ok.get("lastSyncError"), "")
+        self.assertEqual(state_ok.get("lastSyncErrorKind"), "")
+        self.assertIn("ghp_expired", seen_tokens)
+        self.assertIn("ghp_fresh", seen_tokens)
+
 
 if __name__ == "__main__":
     unittest.main()

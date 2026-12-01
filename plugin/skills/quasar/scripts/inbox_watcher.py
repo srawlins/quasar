@@ -52,6 +52,7 @@ from collect_pr_context import (
     WORKSPACES_STATE_DIR,
     archive_review_session,
     auto_detect_repo_dir,
+    find_gh_binary,
     get_github_token,
     get_session_paths,
     infer_owner_repo,
@@ -113,6 +114,7 @@ DEFAULT_INBOX_SETTINGS: Dict[str, Any] = {
     "cliFallbackModels": [],  # [] = auto-discover fallbacks on quota exhaustion; ["none"] = no fallback
     "cliAgent": "",  # "" = agy default main agent
     "pollIntervalMinutes": 15,
+    "reviewTimeoutMinutes": 60,
     "maxConcurrency": 1,
     "maxReviewsPerCycle": 1,
     "maxReviewsPerDay": 6,
@@ -308,6 +310,11 @@ def normalize_inbox_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if "pollIntervalMinutes" in raw:
         try:
             out["pollIntervalMinutes"] = max(2, min(720, int(raw["pollIntervalMinutes"])))
+        except Exception:
+            pass
+    if "reviewTimeoutMinutes" in raw:
+        try:
+            out["reviewTimeoutMinutes"] = max(5, min(240, int(raw["reviewTimeoutMinutes"])))
         except Exception:
             pass
     if "maxConcurrency" in raw:
@@ -557,7 +564,7 @@ _AGY_CLI_SUPPORT_CACHE: Dict[str, bool] = {}
 
 
 def _is_headless_agy_cli(bin_path: str) -> bool:
-    """Verifies that a candidate `agy`/`jetski` binary is the headless CLI (not an IDE launcher)."""
+    """Verifies that a candidate CLI binary supports headless print/stream-json mode (not an IDE launcher)."""
     try:
         real_p = os.path.realpath(bin_path)
     except Exception:
@@ -579,22 +586,59 @@ def _is_headless_agy_cli(bin_path: str) -> bool:
     return supported
 
 
+def _discover_gemini_cli_names() -> List[str]:
+    """Discovers `agy` plus any compatible CLI binary name inferred from `~/.gemini/<app>/` profiles."""
+    names: List[str] = ["agy"]
+    gemini_root = os.path.expanduser("~/.gemini")
+    skip_dirs = {"quasar", "config", "bin", "antigravity", "antigravity-cli", "antigravity-browser-profile"}
+    if os.path.isdir(gemini_root):
+        try:
+            for entry in sorted(os.listdir(gemini_root)):
+                if entry.startswith(".") or entry in skip_dirs or entry in names:
+                    continue
+                sub = os.path.join(gemini_root, entry)
+                if not os.path.isdir(sub):
+                    continue
+                if (
+                    os.path.isdir(os.path.join(sub, "brain"))
+                    or os.path.isdir(os.path.join(sub, "daemon"))
+                    or os.path.isfile(os.path.join(sub, "bin", "agentapi"))
+                ):
+                    names.append(entry)
+        except Exception:
+            pass
+    return names
+
+
 def find_agy_binary() -> Optional[str]:
-    explicit = (os.environ.get("AGY_BIN") or "").strip()
+    explicit = (os.environ.get("QUASAR_CLI_BIN") or os.environ.get("AGY_BIN") or "").strip()
     if explicit and os.path.isfile(explicit) and os.access(explicit, os.X_OK):
         return explicit
 
+    try:
+        if os.path.isfile(INBOX_SETTINGS_PATH):
+            with open(INBOX_SETTINGS_PATH, "r", encoding="utf-8") as sf:
+                cfg_bin = str(json.load(sf).get("cliBinary") or "").strip()
+            if cfg_bin:
+                cfg_bin = os.path.expanduser(cfg_bin)
+                if os.path.isfile(cfg_bin) and os.access(cfg_bin, os.X_OK):
+                    return cfg_bin
+    except Exception:
+        pass
+
+    candidates: List[str] = []
+    for name in _discover_gemini_cli_names():
+        candidates.extend(
+            [
+                os.path.expanduser(f"~/.gemini/bin/{name}"),
+                f"/opt/homebrew/bin/{name}",
+                f"/usr/local/bin/{name}",
+                shutil.which(name) or "",
+            ]
+        )
+
     seen_real = set()
-    for cand in [
-        os.path.expanduser("~/.gemini/bin/agy"),
-        "/opt/homebrew/bin/agy",
-        "/usr/local/bin/agy",
-        shutil.which("agy") or "",
-        os.path.expanduser("~/.gemini/bin/jetski"),
-        "/opt/homebrew/bin/jetski",
-        "/usr/local/bin/jetski",
-        shutil.which("jetski") or "",
-    ]:
+    for cand in candidates:
         if not cand or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
             continue
         real_c = os.path.realpath(cand)
@@ -848,6 +892,38 @@ def _gh_api_get(path_or_url: str, token: str, timeout: float = 20.0, flush_etag:
         raise
 
 
+def _is_http_401(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 401:
+        return True
+    msg = str(exc).lower()
+    return "401" in msg and ("unauthorized" in msg or "bad credentials" in msg)
+
+
+def _get_fallback_github_token(failed_token: str) -> Optional[str]:
+    """Returns an alternate GitHub token (GITHUB_TOKEN / GH_TOKEN / `gh auth token`) different from `failed_token`."""
+    failed = (failed_token or "").strip()
+    for env_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        cand = (os.environ.get(env_key) or "").strip()
+        if cand and cand != failed:
+            return cand
+    gh = find_gh_binary()
+    if gh:
+        try:
+            res = subprocess.run([gh, "auth", "token"], capture_output=True, text=True, timeout=5)
+            cand = (res.stdout or "").strip()
+            if res.returncode == 0 and cand and cand != failed:
+                return cand
+        except Exception:
+            pass
+    return None
+
+
+GITHUB_AUTH_401_MSG = (
+    "GitHub authentication failed (401 Unauthorized — token expired, revoked, or invalid). "
+    "Update your GitHub token in Quasar to resume syncing."
+)
+
+
 def resolve_github_login(token: str, cached_login: str = "") -> str:
     stored = (load_stored_github_auth().get("login") or "").strip()
     if stored:
@@ -881,23 +957,44 @@ def sync_github_queue(
             g_cnt = _sync_configured_gerrit_hosts(cfg, st)
             st["lastSyncedAt"] = _now_iso()
             st["lastSyncError"] = ""
+            st["lastSyncErrorKind"] = ""
             save_inbox_state(st)
             return {"ok": True, "login": "", "discoveredCount": g_cnt, "state": st}
         st["lastSyncError"] = (
             "No GitHub token configured. Connect your GitHub API key in Quasar to sync your PR Inbox."
         )
+        st["lastSyncErrorKind"] = "github_auth_missing"
         save_inbox_state(st)
         return {"ok": False, "error": st["lastSyncError"], "state": st}
 
     try:
         login = resolve_github_login(token, str(st.get("githubLogin") or ""))
     except Exception as exc:
-        st["lastSyncError"] = f"GitHub authentication failed: {exc}"
-        save_inbox_state(st)
-        return {"ok": False, "error": st["lastSyncError"], "state": st}
+        if _is_http_401(exc):
+            fb = _get_fallback_github_token(token)
+            if fb:
+                try:
+                    token = fb
+                    login = resolve_github_login(token, str(st.get("githubLogin") or ""))
+                except Exception as exc2:
+                    st["lastSyncError"] = GITHUB_AUTH_401_MSG if _is_http_401(exc2) else f"GitHub authentication failed: {exc2}"
+                    st["lastSyncErrorKind"] = "github_auth_401" if _is_http_401(exc2) else ""
+                    save_inbox_state(st)
+                    return {"ok": False, "error": st["lastSyncError"], "state": st}
+            else:
+                st["lastSyncError"] = GITHUB_AUTH_401_MSG
+                st["lastSyncErrorKind"] = "github_auth_401"
+                save_inbox_state(st)
+                return {"ok": False, "error": st["lastSyncError"], "state": st}
+        else:
+            st["lastSyncError"] = f"GitHub authentication failed: {exc}"
+            st["lastSyncErrorKind"] = ""
+            save_inbox_state(st)
+            return {"ok": False, "error": st["lastSyncError"], "state": st}
 
     if not login:
         st["lastSyncError"] = "Could not determine GitHub username from token."
+        st["lastSyncErrorKind"] = "github_auth_401"
         save_inbox_state(st)
         return {"ok": False, "error": st["lastSyncError"], "state": st}
 
@@ -986,61 +1083,77 @@ def sync_github_queue(
 
     # Stage 1: Fetch lightweight PR lists from `/search/issues` first (ETag-cached; stops at page 1 on incremental polls)
     discovered: Dict[str, Dict[str, Any]] = {}
-    try:
-        for role, q in queries:
-            enc_q = urllib.parse.quote(q)
-            for page in range(1, 4):
-                search_res = _gh_api_get(
-                    f"/search/issues?q={enc_q}&sort=updated&order=desc&per_page=100&page={page}",
-                    token,
-                    flush_etag=False,
-                )
-                items = search_res.get("items") or []
-                for issue in items:
-                    if issue.get("draft") and not cfg.get("includeDrafts"):
-                        continue
-                    repo_api_url = str(issue.get("repository_url") or "")
-                    m_repo = re.search(r"/repos/([^/]+)/([^/]+)$", repo_api_url)
-                    pr_num = int(issue.get("number") or 0)
-                    if not m_repo or pr_num <= 0:
-                        continue
-                    owner, repo = m_repo.group(1), m_repo.group(2)
-                    item_id = f"{owner}-{repo}-pr-{pr_num}"
-                    prev_disc = discovered.get(item_id)
-                    if prev_disc is None:
-                        discovered[item_id] = {
-                            "owner": owner,
-                            "repo": repo,
-                            "number": pr_num,
-                            "role": role,
-                            "matchedRoles": [role],
-                            "title": str(issue.get("title") or f"PR #{pr_num}"),
-                            "html_url": str(issue.get("html_url") or f"https://github.com/{owner}/{repo}/pull/{pr_num}"),
-                            "author": str((issue.get("user") or {}).get("login") or ""),
-                            "issue_updated_at": str(issue.get("updated_at") or _now_iso()),
-                            "issue_comments": int(issue.get("comments") or 0),
-                        }
-                    else:
-                        m_roles: List[str] = list(prev_disc.get("matchedRoles") or [str(prev_disc.get("role") or role)])
-                        if role not in m_roles:
-                            m_roles.append(role)
-                        m_roles.sort(key=lambda r: role_priority.get(r, 9))
-                        prev_disc["matchedRoles"] = m_roles
-                        if role_priority.get(role, 9) < role_priority.get(str(prev_disc.get("role")), 9):
-                            prev_disc["role"] = role
-                if len(items) < 100:
-                    break
-                if not do_full_sweep and prev_synced_dt is not None:
-                    oldest_dt = _parse_iso_dt(str((items[-1] or {}).get("updated_at") or ""))
-                    if oldest_dt is not None and oldest_dt <= prev_synced_dt:
-                        if truncated_search_cutoff is None or oldest_dt < truncated_search_cutoff:
-                            truncated_search_cutoff = oldest_dt
+    tried_fallback_token = False
+    while True:
+        discovered.clear()
+        truncated_search_cutoff = None
+        try:
+            for role, q in queries:
+                enc_q = urllib.parse.quote(q)
+                for page in range(1, 4):
+                    search_res = _gh_api_get(
+                        f"/search/issues?q={enc_q}&sort=updated&order=desc&per_page=100&page={page}",
+                        token,
+                        flush_etag=False,
+                    )
+                    items = search_res.get("items") or []
+                    for issue in items:
+                        if issue.get("draft") and not cfg.get("includeDrafts"):
+                            continue
+                        repo_api_url = str(issue.get("repository_url") or "")
+                        m_repo = re.search(r"/repos/([^/]+)/([^/]+)$", repo_api_url)
+                        pr_num = int(issue.get("number") or 0)
+                        if not m_repo or pr_num <= 0:
+                            continue
+                        owner, repo = m_repo.group(1), m_repo.group(2)
+                        item_id = f"{owner}-{repo}-pr-{pr_num}"
+                        prev_disc = discovered.get(item_id)
+                        if prev_disc is None:
+                            discovered[item_id] = {
+                                "owner": owner,
+                                "repo": repo,
+                                "number": pr_num,
+                                "role": role,
+                                "matchedRoles": [role],
+                                "title": str(issue.get("title") or f"PR #{pr_num}"),
+                                "html_url": str(issue.get("html_url") or f"https://github.com/{owner}/{repo}/pull/{pr_num}"),
+                                "author": str((issue.get("user") or {}).get("login") or ""),
+                                "issue_updated_at": str(issue.get("updated_at") or _now_iso()),
+                                "issue_comments": int(issue.get("comments") or 0),
+                            }
+                        else:
+                            m_roles: List[str] = list(prev_disc.get("matchedRoles") or [str(prev_disc.get("role") or role)])
+                            if role not in m_roles:
+                                m_roles.append(role)
+                            m_roles.sort(key=lambda r: role_priority.get(r, 9))
+                            prev_disc["matchedRoles"] = m_roles
+                            if role_priority.get(role, 9) < role_priority.get(str(prev_disc.get("role")), 9):
+                                prev_disc["role"] = role
+                    if len(items) < 100:
                         break
-    except Exception as exc:
-        _flush_etag_cache()
-        st["lastSyncError"] = f"GitHub search failed: {exc}"
-        save_inbox_state(st)
-        return {"ok": False, "error": st["lastSyncError"], "state": st}
+                    if not do_full_sweep and prev_synced_dt is not None:
+                        oldest_dt = _parse_iso_dt(str((items[-1] or {}).get("updated_at") or ""))
+                        if oldest_dt is not None and oldest_dt <= prev_synced_dt:
+                            if truncated_search_cutoff is None or oldest_dt < truncated_search_cutoff:
+                                truncated_search_cutoff = oldest_dt
+                            break
+            break
+        except Exception as exc:
+            if _is_http_401(exc) and not tried_fallback_token:
+                fb = _get_fallback_github_token(token)
+                if fb:
+                    tried_fallback_token = True
+                    token = fb
+                    continue
+            _flush_etag_cache()
+            if _is_http_401(exc):
+                st["lastSyncError"] = GITHUB_AUTH_401_MSG
+                st["lastSyncErrorKind"] = "github_auth_401"
+            else:
+                st["lastSyncError"] = f"GitHub search failed: {exc}"
+                st["lastSyncErrorKind"] = ""
+            save_inbox_state(st)
+            return {"ok": False, "error": st["lastSyncError"], "state": st}
 
     items_map: Dict[str, Any] = st.setdefault("items", {})
     open_ids = set(discovered.keys())
@@ -1464,6 +1577,7 @@ def sync_github_queue(
     if do_full_sweep or truncated_search_cutoff is None:
         st["lastFullSweepAt"] = st["lastSyncedAt"]
     st["lastSyncError"] = ""
+    st["lastSyncErrorKind"] = ""
     save_inbox_state(st)
     return {
         "ok": True,
@@ -2596,8 +2710,12 @@ def run_precompute_for_item(
     agy_cmd.append(f"--settings={session_settings}")
     agy_cmd.append(f"--print={prompt}")
 
-    timeout_by_effort = {"low": 1200, "medium": 1800, "high": 2400}
-    timeout_sec = timeout_by_effort.get(effort, 2400)
+    default_timeout_sec = 3600  # 60 minutes
+    try:
+        cfg_timeout_min = int(cfg.get("reviewTimeoutMinutes") or 0)
+    except Exception:
+        cfg_timeout_min = 0
+    timeout_sec = max(300, cfg_timeout_min * 60) if cfg_timeout_min > 0 else default_timeout_sec
     log_path = os.path.join(item_dir, "precompute.log")
     run_cwd = real_repo if (real_repo and os.path.isdir(real_repo)) else item_dir
     run_start_ts = time.time()
@@ -3565,6 +3683,7 @@ def build_inbox_payload() -> Dict[str, Any]:
         "lastSyncedAt": state.get("lastSyncedAt"),
         "lastCycleAt": state.get("lastCycleAt"),
         "lastSyncError": state.get("lastSyncError") or "",
+        "lastSyncErrorKind": state.get("lastSyncErrorKind") or "",
         "lastQuotaExhaustedAt": state.get("lastQuotaExhaustedAt") or "",
         "budget": {
             "date": state.get("budgetDate"),

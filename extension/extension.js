@@ -538,14 +538,66 @@ function isHeadlessAgyCli(binPath) {
   return supported;
 }
 
+function discoverGeminiCliNames() {
+  const names = ['agy'];
+  const geminiRoot = path.join(os.homedir(), '.gemini');
+  const skipDirs = new Set([
+    'quasar',
+    'config',
+    'bin',
+    'antigravity',
+    'antigravity-cli',
+    'antigravity-browser-profile',
+  ]);
+  if (fs.existsSync(geminiRoot)) {
+    try {
+      const entries = fs.readdirSync(geminiRoot, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name)
+      );
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.') || skipDirs.has(entry.name)) {
+          continue;
+        }
+        if (names.includes(entry.name)) continue;
+        const sub = path.join(geminiRoot, entry.name);
+        if (
+          fs.existsSync(path.join(sub, 'brain')) ||
+          fs.existsSync(path.join(sub, 'daemon')) ||
+          fs.existsSync(path.join(sub, 'bin', 'agentapi'))
+        ) {
+          names.push(entry.name);
+        }
+      }
+    } catch (_) {}
+  }
+  return names;
+}
+
 function findAgyBinary() {
-  const explicit = String(process.env.AGY_BIN || '').trim();
+  const explicit = String(process.env.QUASAR_CLI_BIN || process.env.AGY_BIN || '').trim();
   if (explicit && fs.existsSync(explicit)) {
     try {
       fs.accessSync(explicit, fs.constants.X_OK);
       return explicit;
     } catch (_) {}
   }
+
+  try {
+    const settingsPath = path.join(os.homedir(), '.gemini', 'quasar', 'inbox', 'settings.json');
+    if (fs.existsSync(settingsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      const cfgBin = String((parsed && parsed.cliBinary) || '').trim();
+      if (cfgBin) {
+        const expanded = cfgBin.startsWith('~/')
+          ? path.join(os.homedir(), cfgBin.slice(2))
+          : cfgBin;
+        if (fs.existsSync(expanded)) {
+          fs.accessSync(expanded, fs.constants.X_OK);
+          return expanded;
+        }
+      }
+    }
+  } catch (_) {}
 
   const whichBin = (name) => {
     try {
@@ -559,16 +611,15 @@ function findAgyBinary() {
     }
   };
 
-  const candidates = [
-    path.join(os.homedir(), '.gemini', 'bin', 'agy'),
-    '/opt/homebrew/bin/agy',
-    '/usr/local/bin/agy',
-    whichBin('agy'),
-    path.join(os.homedir(), '.gemini', 'bin', 'jetski'),
-    '/opt/homebrew/bin/jetski',
-    '/usr/local/bin/jetski',
-    whichBin('jetski'),
-  ];
+  const candidates = [];
+  for (const name of discoverGeminiCliNames()) {
+    candidates.push(
+      path.join(os.homedir(), '.gemini', 'bin', name),
+      `/opt/homebrew/bin/${name}`,
+      `/usr/local/bin/${name}`,
+      whichBin(name)
+    );
+  }
   const seenReal = new Set();
   for (const cand of candidates) {
     if (!cand || !fs.existsSync(cand)) continue;
@@ -2146,6 +2197,7 @@ const DEFAULT_INBOX_SETTINGS = {
   cliFallbackModels: [],
   cliAgent: '',
   pollIntervalMinutes: 15,
+  reviewTimeoutMinutes: 60,
   maxConcurrency: 1,
   maxReviewsPerCycle: 1,
   maxReviewsPerDay: 6,
@@ -2275,6 +2327,7 @@ function loadInboxPayloadSync() {
     budgetDate: today,
     reviewsRunToday: 0,
     lastSyncError: '',
+    lastSyncErrorKind: '',
     items: {},
   };
   if (fs.existsSync(INBOX_INDEX_PATH)) {
@@ -2522,6 +2575,7 @@ function loadInboxPayloadSync() {
     githubLogin: state.githubLogin || '',
     lastSyncedAt: state.lastSyncedAt || null,
     lastSyncError: state.lastSyncError || '',
+    lastSyncErrorKind: state.lastSyncErrorKind || '',
     lastQuotaExhaustedAt: state.lastQuotaExhaustedAt || '',
     budget: {
       reviewsRunToday: runToday,
@@ -2664,7 +2718,7 @@ class InboxTreeProvider {
 
   getChildren(element) {
     const payload = loadInboxPayloadSync();
-    const { settings, daemon, liveStatus, budget, items, lastSyncedAt, lastSyncError } = payload;
+    const { settings, daemon, liveStatus, budget, items, lastSyncedAt, lastSyncError, lastSyncErrorKind } = payload;
 
     if (!element) {
       const roots = [];
@@ -2725,17 +2779,43 @@ class InboxTreeProvider {
       };
       roots.push(statusItem);
 
+      const isGithubAuthErr = Boolean(
+        lastSyncError &&
+          (lastSyncErrorKind === 'github_auth_401' ||
+            lastSyncErrorKind === 'github_auth_missing' ||
+            /401|unauthorized|bad credentials|token|authentication failed/i.test(lastSyncError))
+      );
+      if (!isGithubAuthErr) {
+        this._lastPromptedGithubAuthError = '';
+      } else if (this._lastPromptedGithubAuthError !== lastSyncError) {
+        this._lastPromptedGithubAuthError = lastSyncError;
+        vscode.window
+          .showWarningMessage(
+            `Quasar: ${lastSyncError}`,
+            'Update GitHub Token',
+            'Dismiss'
+          )
+          .then((choice) => {
+            if (choice === 'Update GitHub Token') {
+              vscode.commands.executeCommand('quasar.configureGithubToken');
+            }
+          });
+      }
+
       if (lastSyncError) {
         const errItem = new vscode.TreeItem(
-          `Sync Issue: ${lastSyncError}`,
+          isGithubAuthErr ? `🔑 ${lastSyncError}` : `Sync Issue: ${lastSyncError}`,
           vscode.TreeItemCollapsibleState.None
         );
         errItem.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('charts.yellow'));
+        errItem.tooltip = isGithubAuthErr
+          ? 'Click to update your GitHub Personal Access Token'
+          : 'Click to retry syncing your PR Inbox';
         errItem.command = {
-          command: lastSyncError.toLowerCase().includes('token')
+          command: isGithubAuthErr
             ? 'quasar.configureGithubToken'
             : 'quasar.syncInboxNow',
-          title: 'Resolve Inbox Sync Issue',
+          title: isGithubAuthErr ? 'Update GitHub Token' : 'Resolve Inbox Sync Issue',
         };
         roots.push(errItem);
       }
@@ -4169,9 +4249,26 @@ class CommentsTreeProvider {
     const isOwned = pr.isOwnedByUser !== false;
 
     if (!element) {
+      const isResolvedInDelta = (t) =>
+        Boolean(
+          t &&
+            (t.resolvedInDelta ||
+              /^\[✅\s*Resolved\b/i.test(String(t.title || '').trim()))
+        );
       let didAutoStage = false;
       for (const t of threads) {
-        if (isReviewCommentThread(t) && t.status === 'candidate' && !t.unstagedByUser) {
+        if (isResolvedInDelta(t) && !t.restagedByUser && (t.status === 'staged' || t.stagedForGithub)) {
+          t.status = 'candidate';
+          t.stagedForGithub = false;
+          t.unstagedByUser = true;
+          t.resolvedInDelta = true;
+          didAutoStage = true;
+        } else if (
+          isReviewCommentThread(t) &&
+          t.status === 'candidate' &&
+          !t.unstagedByUser &&
+          !isResolvedInDelta(t)
+        ) {
           t.status = 'staged';
           didAutoStage = true;
         }
@@ -4347,13 +4444,15 @@ class CommentsTreeProvider {
           rootNodes.push(buildFixActionNode());
         }
       }
-      const candidates = activeThreads.filter(
+      const allCandidates = activeThreads.filter(
         (t) =>
           isReviewCommentThread(t) &&
           t.status !== 'staged' &&
           t.status !== 'uncertain' &&
           t.status !== 'fixed'
       );
+      const resolvedInDeltaThreads = allCandidates.filter((t) => isResolvedInDelta(t));
+      const candidates = allCandidates.filter((t) => !isResolvedInDelta(t));
       const qaThreads = activeThreads.filter(
         (t) => t.kind === 'user_qa' && t.status !== 'staged' && t.status !== 'fixed'
       );
@@ -4474,6 +4573,17 @@ class CommentsTreeProvider {
                 label: `Unstaged Draft Findings (${candidates.length})`,
                 icon: 'sparkle',
                 items: candidates,
+                expanded: true,
+              },
+            ]
+          : []),
+        ...(resolvedInDeltaThreads.length > 0
+          ? [
+              {
+                id: 'resolved-in-delta',
+                label: `✅ Resolved in Latest Commit (${resolvedInDeltaThreads.length})`,
+                icon: 'pass-filled',
+                items: resolvedInDeltaThreads,
                 expanded: true,
               },
             ]
@@ -7689,10 +7799,14 @@ function activate(context) {
         if (t) {
           if (t.status === 'staged') {
             t.status = 'candidate';
+            t.stagedForGithub = false;
             t.unstagedByUser = true;
           } else {
             t.status = 'staged';
+            t.stagedForGithub = true;
+            t.restagedByUser = true;
             delete t.unstagedByUser;
+            delete t.resolvedInDelta;
           }
           saveActiveSession(curSession);
           refreshAllUI(false);
@@ -8613,12 +8727,12 @@ function activate(context) {
           refreshInboxUI(false);
           if (!res || !res.ok) {
             const errMsg = (res && res.error) || 'Failed to sync GitHub PR Inbox.';
-            if (errMsg.toLowerCase().includes('token')) {
+            if (/401|unauthorized|bad credentials|token|authentication failed/i.test(errMsg)) {
               const pick = await vscode.window.showWarningMessage(
                 errMsg,
-                'Configure GitHub API Key...'
+                'Update GitHub Token...'
               );
-              if (pick === 'Configure GitHub API Key...') {
+              if (pick === 'Update GitHub Token...') {
                 await vscode.commands.executeCommand('quasar.configureGithubToken');
               }
             } else {
@@ -9023,6 +9137,11 @@ function activate(context) {
             act: 'poll_interval',
           },
           {
+            label: `$(watch) Review Timeout: ${cfg.reviewTimeoutMinutes || 60} minutes`,
+            description: 'Maximum runtime per review before Quasar cancels it (default: 60m)',
+            act: 'review_timeout',
+          },
+          {
             label: `$(flame) Background Effort & Format: ${String(cfg.effort || 'high').toUpperCase()} • ${cfg.commentsOnly ? 'Comments Only' : 'Full CliffsNotes + Tour'
               }`,
             description: 'Default effort level and output format for background pre-reviews',
@@ -9140,6 +9259,21 @@ function activate(context) {
               '--configure',
               '--poll-minutes',
               String(Math.max(2, Number(val.trim()))),
+            ]);
+            refreshInboxUI(false);
+          }
+        } else if (picked.act === 'review_timeout') {
+          const val = await vscode.window.showInputBox({
+            title: 'Review Timeout (Minutes)',
+            prompt: 'Maximum time (5–240 minutes) to wait for a review before timing out (default: 60)',
+            value: String(cfg.reviewTimeoutMinutes || 60),
+          });
+          if (val !== undefined && /^\d+$/.test(val.trim())) {
+            const clamped = Math.max(5, Math.min(240, Number(val.trim())));
+            await runInboxWatcher([
+              '--configure',
+              '--settings-json',
+              JSON.stringify({ reviewTimeoutMinutes: clamped }),
             ]);
             refreshInboxUI(false);
           }
@@ -11250,7 +11384,9 @@ function activate(context) {
         }
         target.status = 'staged';
         target.stagedForGithub = true;
+        target.restagedByUser = true;
         delete target.unstagedByUser;
+        delete target.resolvedInDelta;
         saveActiveSession(session);
         await runManagePreferences(['--record-feedback', '--thread-id', id, '--action', 'stage']);
         refreshAllUI(false);
@@ -11292,6 +11428,7 @@ function activate(context) {
       const target = (session.threads || []).find((t) => t.id === id);
       if (target) {
         target.status = 'candidate';
+        target.stagedForGithub = false;
         target.unstagedByUser = true;
         saveActiveSession(session);
         refreshAllUI(false);
@@ -13639,6 +13776,8 @@ function activate(context) {
         verifyRes.name ? ` (${verifyRes.name})` : ''
       }! Quasar can now publish reviews to PRs as you.`
     );
+    // Clear any stale 401 inbox sync warning right away
+    runInboxWatcher(['--sync-now'], 45000).then(() => refreshInboxUI(false)).catch(() => {});
     return true;
   }
 

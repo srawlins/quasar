@@ -68,7 +68,7 @@ _AGY_CLI_SUPPORT_CACHE: Dict[str, bool] = {}
 
 
 def _is_headless_agy_cli(bin_path: str) -> bool:
-    """Verifies that a candidate `agy`/`jetski` binary is the headless CLI (not an IDE launcher)."""
+    """Verifies that a candidate CLI binary supports headless print/stream-json mode (not an IDE launcher)."""
     try:
         real_p = os.path.realpath(bin_path)
     except Exception:
@@ -90,23 +90,61 @@ def _is_headless_agy_cli(bin_path: str) -> bool:
     return supported
 
 
+def _discover_gemini_cli_names() -> List[str]:
+    """Discovers `agy` plus any compatible CLI binary name inferred from `~/.gemini/<app>/` profiles."""
+    names: List[str] = ["agy"]
+    gemini_root = os.path.expanduser("~/.gemini")
+    skip_dirs = {"quasar", "config", "bin", "antigravity", "antigravity-cli", "antigravity-browser-profile"}
+    if os.path.isdir(gemini_root):
+        try:
+            for entry in sorted(os.listdir(gemini_root)):
+                if entry.startswith(".") or entry in skip_dirs or entry in names:
+                    continue
+                sub = os.path.join(gemini_root, entry)
+                if not os.path.isdir(sub):
+                    continue
+                if (
+                    os.path.isdir(os.path.join(sub, "brain"))
+                    or os.path.isdir(os.path.join(sub, "daemon"))
+                    or os.path.isfile(os.path.join(sub, "bin", "agentapi"))
+                ):
+                    names.append(entry)
+        except Exception:
+            pass
+    return names
+
+
 def find_agy_binary() -> Optional[str]:
     import shutil
 
-    explicit = (os.environ.get("AGY_BIN") or "").strip()
+    explicit = (os.environ.get("QUASAR_CLI_BIN") or os.environ.get("AGY_BIN") or "").strip()
     if explicit and os.path.isfile(explicit) and os.access(explicit, os.X_OK):
         return explicit
 
-    candidates = [
-        os.path.expanduser("~/.gemini/bin/agy"),
-        "/opt/homebrew/bin/agy",
-        "/usr/local/bin/agy",
-        shutil.which("agy") or "",
-        os.path.expanduser("~/.gemini/bin/jetski"),
-        "/opt/homebrew/bin/jetski",
-        "/usr/local/bin/jetski",
-        shutil.which("jetski") or "",
-    ]
+    # Optional user-configured binary path in ~/.gemini/quasar/inbox/settings.json (`cliBinary`)
+    try:
+        iw_settings_path = os.path.join(STATE_DIR, "inbox", "settings.json")
+        if os.path.isfile(iw_settings_path):
+            with open(iw_settings_path, "r", encoding="utf-8") as sf:
+                cfg_bin = str(json.load(sf).get("cliBinary") or "").strip()
+            if cfg_bin:
+                cfg_bin = os.path.expanduser(cfg_bin)
+                if os.path.isfile(cfg_bin) and os.access(cfg_bin, os.X_OK):
+                    return cfg_bin
+    except Exception:
+        pass
+
+    candidates: List[str] = []
+    for name in _discover_gemini_cli_names():
+        candidates.extend(
+            [
+                os.path.expanduser(f"~/.gemini/bin/{name}"),
+                f"/opt/homebrew/bin/{name}",
+                f"/usr/local/bin/{name}",
+                shutil.which(name) or "",
+            ]
+        )
+
     seen_real = set()
     for c in candidates:
         if not c or not os.path.isfile(c) or not os.access(c, os.X_OK):
@@ -1020,7 +1058,7 @@ def get_live_agent_status(session: Optional[Dict[str, Any]], all_sessions: List[
         if not is_cli_job and current_max_mtime > baseline_mtime + 0.5 and (now - started_at) > 1.0:
             ACTIVE_AGENT_JOB["active"] = False
             ACTIVE_AGENT_JOB["completedAt"] = now
-        elif (now - started_at) > (1800 if is_cli_job else 600):
+        elif (now - started_at) > 3600:
             ACTIVE_AGENT_JOB["active"] = False
 
     if not ACTIVE_AGENT_JOB.get("active") and ACTIVE_AGENT_JOB.get("completedAt"):
@@ -2135,7 +2173,13 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
             <span class="q-badge">Daily Cap: ${esc(dayCapLabel)}</span>
             <span class="q-badge">Concurrency: ${cfg.maxConcurrency || 1}</span>
           </div>
-          ${inbox.lastSyncError ? `<div class="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/40 rounded p-2.5">⚠️ ${esc(inbox.lastSyncError)}</div>` : ''}
+          ${inbox.lastSyncError ? (() => {
+            const isAuthErr = inbox.lastSyncErrorKind === 'github_auth_401' || inbox.lastSyncErrorKind === 'github_auth_missing' || /401|unauthorized|bad credentials|token|authentication failed/i.test(String(inbox.lastSyncError || ''));
+            return `<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/40 rounded p-2.5">
+              <span>⚠️ ${esc(inbox.lastSyncError)}</span>
+              ${isAuthErr ? `<button class="q-btn q-btn-primary text-xs" onclick="openTokenModal()">🔑 Update GitHub Token</button>` : ''}
+            </div>`;
+          })() : ''}
         </div>
         ${groupsHtml || `<div class="q-card p-6 text-center text-xs text-[var(--q-muted)]">No open PRs in your Inbox yet. Click <b>🔄 Sync Queue (0 Tokens)</b> to pull your GitHub review queue, or <b>⚙️ Settings & Auto-Review Flags</b> to configure watched sources.</div>`}
       `;
@@ -2148,7 +2192,11 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         await refreshState(STATE?.activeSession?.sessionId);
         showToast('📥 GitHub PR Inbox synced!');
       } else {
-        showToast(res?.error || 'Failed to sync GitHub PR Inbox', true);
+        const errMsg = res?.error || 'Failed to sync GitHub PR Inbox';
+        showToast(errMsg, true);
+        if (/401|unauthorized|bad credentials|token|authentication failed/i.test(errMsg)) {
+          openTokenModal(errMsg);
+        }
       }
     }
 
@@ -2335,7 +2383,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
               <input id="inbMaxDay" type="number" min="0" max="200" class="w-full bg-black/40 border border-[var(--q-border)] rounded p-2" value="${cfg.maxReviewsPerDay ?? 6}" />
             </div>
           </div>
-          <div class="grid grid-cols-2 gap-2">
+          <div class="grid grid-cols-3 gap-2">
             <div>
               <label class="block font-semibold mb-1">Max Concurrency</label>
               <input id="inbConc" type="number" min="1" max="4" class="w-full bg-black/40 border border-[var(--q-border)] rounded p-2" value="${cfg.maxConcurrency || 1}" />
@@ -2343,6 +2391,10 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
             <div>
               <label class="block font-semibold mb-1">Recency Cutoff (days, 0=all)</label>
               <input id="inbRecency" type="number" min="0" max="365" class="w-full bg-black/40 border border-[var(--q-border)] rounded p-2" value="${cfg.onlyUpdatedWithinDays ?? 14}" />
+            </div>
+            <div>
+              <label class="block font-semibold mb-1">Review Timeout (min)</label>
+              <input id="inbTimeout" type="number" min="5" max="240" class="w-full bg-black/40 border border-[var(--q-border)] rounded p-2" value="${cfg.reviewTimeoutMinutes ?? 60}" />
             </div>
           </div>
           <label class="flex items-center gap-2"><input id="inbRestrict" type="checkbox" ${cfg.restrictToWatchedRepos ? 'checked' : ''} /> <span>Restrict <code>@me</code> queries only to Watched Repos above</span></label>
@@ -2361,6 +2413,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         mode: document.getElementById('inbMode')?.value || 'auto_precompute',
         effort: document.getElementById('inbEffort')?.value || 'high',
         pollIntervalMinutes: Number(document.getElementById('inbPoll')?.value || 15),
+        reviewTimeoutMinutes: Number(document.getElementById('inbTimeout')?.value || 60),
         maxReviewsPerCycle: Number(document.getElementById('inbMaxCycle')?.value ?? 1),
         maxReviewsPerDay: Number(document.getElementById('inbMaxDay')?.value ?? 6),
         maxConcurrency: Number(document.getElementById('inbConc')?.value || 1),
@@ -2596,10 +2649,19 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    function isThreadResolvedInDelta(t) {
+      return Boolean(t && !t.restagedByUser && (t.resolvedInDelta || /^\[✅\s*Resolved\b/i.test(String(t.title || '').trim())));
+    }
+
+    function isThreadStaged(t) {
+      if (!t || t.status === 'dismissed' || isThreadResolvedInDelta(t)) return false;
+      return Boolean(t.stagedForGithub || t.status === 'staged');
+    }
+
     function renderThreadCardHtml(t) {
       const sev = String(t.severity || '').toLowerCase();
       const isExistingGh = t.kind === 'github_existing';
-      const isStaged = Boolean(t.stagedForGithub || t.status === 'staged');
+      const isStaged = isThreadStaged(t);
       const ghColorCls = t.triageStatus === 'addressed_or_refuted'
         ? 'text-emerald-300 border-emerald-500/40'
         : t.triageStatus === 'partially_addressed'
@@ -2853,9 +2915,9 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       const isOwned = pr.isOwnedByUser !== false;
       const isRemotePr = Boolean((pr.number && pr.owner && pr.mode !== 'local') || session.isTutorial || pr.mode === 'tutorial');
       const queuedCount = allThreads.filter((t) => t.selectedForFix && t.status !== 'fixed').length;
-      const stagedCount = allThreads.filter((t) => t.stagedForGithub || t.status === 'staged').length;
+      const stagedCount = allThreads.filter((t) => isThreadStaged(t)).length;
       const filtered = allThreads.filter((t) => {
-        if (COMMENT_FILTER === 'staged') return Boolean(t.stagedForGithub || t.status === 'staged');
+        if (COMMENT_FILTER === 'staged') return isThreadStaged(t);
         if (COMMENT_FILTER === 'fix') return Boolean(t.selectedForFix);
         if (COMMENT_FILTER === 'uncertain') return t.status === 'uncertain';
         return true;
@@ -3196,7 +3258,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     }
 
     function openPublishModal() {
-      const stagedCount = (STATE.activeSession?.threads || []).filter((t) => t.status !== 'dismissed' && (t.stagedForGithub || t.status === 'staged')).length;
+      const stagedCount = (STATE.activeSession?.threads || []).filter((t) => isThreadStaged(t)).length;
       showModal(`
         <div class="text-sm font-bold">☁️ Publish Review to GitHub (${stagedCount} staged comment(s))</div>
         <div class="space-y-2 text-xs">
@@ -3282,9 +3344,10 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    function openTokenModal() {
+    function openTokenModal(reasonMsg) {
       showModal(`
         <div class="text-sm font-bold">🔑 Configure GitHub Personal Access Token</div>
+        ${reasonMsg ? `<div class="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/40 rounded p-2">⚠️ ${esc(reasonMsg)}</div>` : ''}
         <p class="text-xs text-[var(--q-muted)]">
           Stored locally in <code>~/.gemini/quasar/github_auth.json</code> (0600) so Quasar can fetch private PRs and publish reviews under your GitHub account.
         </p>
@@ -3384,6 +3447,9 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       });
       if (res && res.ok) {
         showToast(`🔑 Authenticated as @${res.login}!`);
+        if (STATE?.inbox?.lastSyncError) {
+          await apiCall('/api/inbox-sync', 'POST', {}).catch(() => null);
+        }
         await refreshState(STATE.activeSession?.sessionId);
       } else {
         showToast(res?.error || 'Token verification failed', true);
@@ -3875,7 +3941,9 @@ class QuasarWebHandler(BaseHTTPRequestHandler):
                 if not target["stagedForGithub"]:
                     target["unstagedByUser"] = True
                 else:
+                    target["restagedByUser"] = True
                     target.pop("unstagedByUser", None)
+                    target.pop("resolvedInDelta", None)
                 msg = "Staged for GitHub review" if target["stagedForGithub"] else "Unstaged from GitHub review"
             elif act == "toggleFix":
                 target["selectedForFix"] = not bool(target.get("selectedForFix"))

@@ -116,31 +116,59 @@ class TestHubDiscoveryAndDispatch(unittest.TestCase):
         self.assertEqual(res["mode"], "agy-cli")
         cli_mock.assert_called_once()
 
-    def test_find_agy_binary_skips_ide_launcher_and_selects_jetski_cli(self) -> None:
+    def test_find_agy_binary_skips_ide_launcher_and_discovers_gemini_profile_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            # Simulate an Antigravity-family CLI installed alongside a ~/.gemini/<app>/brain profile
+            (Path(tmp) / ".gemini" / "altcli" / "brain").mkdir(parents=True)
             fake_agy = Path(tmp) / "agy"
-            fake_jetski = Path(tmp) / "jetski"
+            fake_alt = Path(tmp) / "altcli"
             fake_agy.write_text("#!/bin/sh\necho 'Antigravity IDE launcher'\n", encoding="utf-8")
-            fake_jetski.write_text("#!/bin/sh\necho '--output-format --print --mode'\n", encoding="utf-8")
+            fake_alt.write_text("#!/bin/sh\necho '--output-format --print --mode'\n", encoding="utf-8")
             fake_agy.chmod(0o755)
-            fake_jetski.chmod(0o755)
+            fake_alt.chmod(0o755)
 
             def fake_which(name: str):
                 if name == "agy":
                     return str(fake_agy)
-                if name == "jetski":
-                    return str(fake_jetski)
+                if name == "altcli":
+                    return str(fake_alt)
                 return None
 
             server._AGY_CLI_SUPPORT_CACHE.clear()
             with mock.patch.dict(os.environ, {}, clear=False), \
                  mock.patch.object(os.path, "expanduser", side_effect=lambda p: p.replace("~", tmp)), \
                  mock.patch("shutil.which", side_effect=fake_which), \
-                 mock.patch.object(os.path, "isfile", side_effect=lambda p: p in (str(fake_agy), str(fake_jetski))):
+                 mock.patch.object(os.path, "isfile", side_effect=lambda p: p in (str(fake_agy), str(fake_alt))):
+                os.environ.pop("QUASAR_CLI_BIN", None)
                 os.environ.pop("AGY_BIN", None)
                 chosen = server.find_agy_binary()
 
-            self.assertEqual(chosen, str(fake_jetski))
+            self.assertEqual(chosen, str(fake_alt))
+
+    def test_find_agy_binary_respects_quasar_cli_bin_and_settings_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_env_cli = Path(tmp) / "envcli"
+            fake_cfg_cli = Path(tmp) / "cfgcli"
+            for p in (fake_env_cli, fake_cfg_cli):
+                p.write_text("#!/bin/sh\necho '--output-format --print --mode'\n", encoding="utf-8")
+                p.chmod(0o755)
+
+            settings_path = Path(tmp) / ".gemini" / "quasar" / "inbox" / "settings.json"
+            settings_path.parent.mkdir(parents=True)
+            settings_path.write_text(json.dumps({"cliBinary": str(fake_cfg_cli)}), encoding="utf-8")
+
+            server._AGY_CLI_SUPPORT_CACHE.clear()
+            with mock.patch.dict(os.environ, {"QUASAR_CLI_BIN": str(fake_env_cli)}, clear=False), \
+                 mock.patch.object(os.path, "expanduser", side_effect=lambda p: p.replace("~", tmp)):
+                self.assertEqual(server.find_agy_binary(), str(fake_env_cli))
+
+            server._AGY_CLI_SUPPORT_CACHE.clear()
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(server, "STATE_DIR", str(Path(tmp) / ".gemini" / "quasar")), \
+                 mock.patch.object(os.path, "expanduser", side_effect=lambda p: p.replace("~", tmp)):
+                os.environ.pop("QUASAR_CLI_BIN", None)
+                os.environ.pop("AGY_BIN", None)
+                self.assertEqual(server.find_agy_binary(), str(fake_cfg_cli))
 
     def test_headless_cli_allow_rules_cover_readonly_probes_and_quasar_scripts(self) -> None:
         captured_cmd = []

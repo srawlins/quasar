@@ -2,6 +2,24 @@
 
 All notable changes to **Quasar** are documented in this file.
 
+## [NEXT]
+
+### Changed
+- **60-Minute Default Review Timeout & Settings Selector (`reviewTimeoutMinutes`)**:
+  - Raised the default review execution timeout from 20–40m (`inbox_watcher.py`) and 10–30m (`server.py`) to **60 minutes (`3600s`)** across all effort levels, and added a **Review Timeout (min)** setting (5–240m) to the Inbox Settings UI across VS Code (`quasar.configureInboxWatcher`), Quasar Web (`server.py`), and Flutter Web/Desktop (`inbox_view.dart`).
+- **Generic Headless CLI Auto-Discovery (`find_agy_binary` / `findAgyBinary`)**:
+  - Replaced hardcoded alternate binary names with dynamic `~/.gemini/<app>/` profile discovery (scanning installed Antigravity-family profiles with `brain/`, `daemon/`, or `bin/agentapi` and validating `--output-format` + `--print` via `--help`), plus explicit `QUASAR_CLI_BIN` / `AGY_BIN` environment variables and optional `cliBinary` override in `~/.gemini/quasar/inbox/settings.json`.
+
+### Fixed
+- **GitHub `401 Unauthorized` Fallback & Token Update Prompt Across All UIs**:
+  - Updated `inbox_watcher.py` (`sync_github_queue`) to automatically fall back to `GITHUB_TOKEN` / `GH_TOKEN` / `gh auth token` if the stored token in `github_auth.json` returns `401 Unauthorized`, and otherwise record `lastSyncErrorKind: "github_auth_401"` with an actionable message.
+  - Updated VS Code (`extension.js`) to proactively prompt with an **`Update GitHub Token`** notification (once per error transition), wire the Inbox sync warning row directly to `quasar.configureGithubToken`, and auto-resync the inbox right after saving a new token.
+  - Updated `quasar-web` (`server.py`) and Flutter Web/Desktop (`inbox_view.dart`, `main.dart`) to show a **`🔑 Update GitHub Token`** button in the sync error banner, open the token modal automatically when a manual sync fails with `401`, and re-sync the inbox after saving a new token.
+- **Incremental Reviews Remove Fixed/Resolved Comments from "Staged for GitHub"**:
+  - Fixed `publish_review_session.py` (`apply_incremental_merge`) so comments marked `resolved` / `fixed` / `drop` in `priorFindingUpdates` (including untouched-file findings or findings re-emitted by ID) set `status = "candidate"`, `stagedForGithub = False`, `unstagedByUser = True`, and `resolvedInDelta = True` instead of leaving `stagedForGithub` / missing `unstagedByUser`.
+  - Fixed `extension.js` auto-staging so resolved-in-delta threads are never re-promoted back to `staged` on load (and self-heals existing `[✅ Resolved ...]` staged threads), moving them into a dedicated **`✅ Resolved in Latest Commit`** sidebar group while still allowing manual re-staging if needed.
+  - Updated `quasar-web` (`server.py`) staged filters and counts to exclude resolved-in-delta threads unless explicitly re-staged by the user.
+
 ## [1.8.0] - 2026-11-20
 
 ### Added
@@ -34,13 +52,13 @@ All notable changes to **Quasar** are documented in this file.
 
 ### Fixed
 - **Fix Web Banner Cross-Contamination During CLI Reviews (`server.py`)**:
-  - Stopped `dispatch_via_agy_cli` from seeding `ACTIVE_AGENT_JOB["conversationId"]` with an unrelated prior chat ID and stopped `get_live_agent_status()` from scanning arbitrary brain directories during an active `agy-cli` job—preventing the web progress banner from showing steps from a different parallel Jetski/IDE conversation. Also added rolling CLI output logging to `~/.gemini/quasar/last_cli_run.log` and raised the CLI job timeout from 10m to 30m.
+  - Stopped `dispatch_via_agy_cli` from seeding `ACTIVE_AGENT_JOB["conversationId"]` with an unrelated prior chat ID and stopped `get_live_agent_status()` from scanning arbitrary brain directories during an active `agy-cli` job—preventing the web progress banner from showing steps from a different parallel CLI/IDE conversation. Also added rolling CLI output logging to `~/.gemini/quasar/last_cli_run.log` and raised the CLI job timeout from 10m to 30m.
 
 ## [1.7.6] - 2026-11-20
 
 ### Fixed
-- **Headless CLI Discovery (`find_agy_binary` / `findAgyBinary`) Rejects IDE Launchers & Supports `jetski` CLI**:
-  - Updated `find_agy_binary()` (`server.py`, `inbox_watcher.py`) and `findAgyBinary()` (`extension.js`) to validate each candidate via `--help` (`--output-format` + `--print`, cached in-process) so older Antigravity IDE launcher symlinks (`~/.antigravity/antigravity/bin/agy`) are skipped in favor of a real headless CLI (`agy` or `jetski`, e.g. `/usr/local/bin/jetski`).
+- **Headless CLI Discovery (`find_agy_binary` / `findAgyBinary`) Rejects IDE Launchers**:
+  - Updated `find_agy_binary()` (`server.py`, `inbox_watcher.py`) and `findAgyBinary()` (`extension.js`) to validate each candidate via `--help` (`--output-format` + `--print`, cached in-process) so older Antigravity IDE launcher symlinks (`~/.antigravity/antigravity/bin/agy`) are skipped in favor of a real headless Antigravity-compatible CLI.
 
 ## [1.7.5] - 2026-11-20
 ### Added

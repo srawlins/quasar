@@ -11,6 +11,7 @@ class InboxView extends StatelessWidget {
     required this.onActivateItem,
     required this.onPrecomputeItem,
     required this.onItemAction,
+    this.onConfigureGithubToken,
   });
 
   final InboxPayload inbox;
@@ -20,6 +21,7 @@ class InboxView extends StatelessWidget {
   final ValueChanged<InboxItem> onActivateItem;
   final ValueChanged<InboxItem> onPrecomputeItem;
   final void Function(InboxItem item, String action) onItemAction;
+  final VoidCallback? onConfigureGithubToken;
 
   Widget _buildScopeRow({
     required String label,
@@ -79,6 +81,8 @@ class InboxView extends StatelessWidget {
         TextEditingController(text: '${cfg.maxConcurrency}');
     final TextEditingController recencyCtrl =
         TextEditingController(text: '${cfg.onlyUpdatedWithinDays}');
+    final TextEditingController timeoutCtrl =
+        TextEditingController(text: '${cfg.reviewTimeoutMinutes}');
     final TextEditingController reposCtrl =
         TextEditingController(text: cfg.watchedRepos.join(', '));
     final TextEditingController customQueryCtrl =
@@ -503,6 +507,17 @@ class InboxView extends StatelessWidget {
                           ),
                         ),
                       ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextField(
+                          controller: timeoutCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Review Timeout (min)',
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 8),
@@ -562,6 +577,8 @@ class InboxView extends StatelessWidget {
       'effort': effort,
       'authoredPrMode': authoredPrMode,
       'pollIntervalMinutes': int.tryParse(pollCtrl.text.trim()) ?? 15,
+      'reviewTimeoutMinutes':
+          (int.tryParse(timeoutCtrl.text.trim()) ?? 60).clamp(5, 240),
       'maxReviewsPerCycle': int.tryParse(maxCycleCtrl.text.trim()) ?? 1,
       'maxReviewsPerDay': int.tryParse(maxDayCtrl.text.trim()) ?? 6,
       'maxConcurrency': int.tryParse(concCtrl.text.trim()) ?? 1,
@@ -595,6 +612,7 @@ class InboxView extends StatelessWidget {
     maxDayCtrl.dispose();
     concCtrl.dispose();
     recencyCtrl.dispose();
+    timeoutCtrl.dispose();
     reposCtrl.dispose();
     customQueryCtrl.dispose();
     extraFlagsCtrl.dispose();
@@ -869,12 +887,29 @@ class InboxView extends StatelessWidget {
               ],
               if (inbox.lastSyncError.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 10),
-                Text(
-                  '⚠️ ${inbox.lastSyncError}',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: Color(0xFFE3B341),
-                  ),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    Text(
+                      '⚠️ ${inbox.lastSyncError}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFFE3B341),
+                      ),
+                    ),
+                    if (inbox.isGithubAuthError &&
+                        onConfigureGithubToken != null)
+                      FilledButton.tonalIcon(
+                        onPressed: onConfigureGithubToken,
+                        icon: const Icon(Icons.key, size: 14),
+                        label: const Text(
+                          'Update GitHub Token',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                  ],
                 ),
               ],
             ],

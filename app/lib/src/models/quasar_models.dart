@@ -87,6 +87,7 @@ class InboxSettings {
     this.cliFallbackModels = const <String>[],
     this.cliAgent = '',
     required this.pollIntervalMinutes,
+    this.reviewTimeoutMinutes = 60,
     required this.maxConcurrency,
     required this.maxReviewsPerCycle,
     required this.maxReviewsPerDay,
@@ -157,6 +158,8 @@ class InboxSettings {
       cliAgent: '${json['cliAgent'] ?? ''}',
       pollIntervalMinutes:
           (json['pollIntervalMinutes'] as num?)?.toInt() ?? 15,
+      reviewTimeoutMinutes:
+          (json['reviewTimeoutMinutes'] as num?)?.toInt() ?? 60,
       maxConcurrency: (json['maxConcurrency'] as num?)?.toInt() ?? 1,
       maxReviewsPerCycle: (json['maxReviewsPerCycle'] as num?)?.toInt() ?? 1,
       maxReviewsPerDay: (json['maxReviewsPerDay'] as num?)?.toInt() ?? 6,
@@ -197,6 +200,7 @@ class InboxSettings {
   final List<String> cliFallbackModels;
   final String cliAgent;
   final int pollIntervalMinutes;
+  final int reviewTimeoutMinutes;
   final int maxConcurrency;
   final int maxReviewsPerCycle;
   final int maxReviewsPerDay;
@@ -343,6 +347,7 @@ class InboxPayload {
     this.errorCount = 0,
     this.quotaErrorCount = 0,
     required this.lastSyncError,
+    this.lastSyncErrorKind = '',
     required this.items,
     this.availableModels = const <CliModelOption>[],
     this.availableAgents = const <String>[],
@@ -382,6 +387,7 @@ class InboxPayload {
       errorCount: (rawCounts['errors'] as num?)?.toInt() ?? 0,
       quotaErrorCount: (rawCounts['quotaErrors'] as num?)?.toInt() ?? 0,
       lastSyncError: '${json['lastSyncError'] ?? ''}',
+      lastSyncErrorKind: '${json['lastSyncErrorKind'] ?? ''}',
       items: rawItems
           .whereType<Map<String, dynamic>>()
           .map(InboxItem.fromJson)
@@ -408,7 +414,20 @@ class InboxPayload {
   final int errorCount;
   final int quotaErrorCount;
   final String lastSyncError;
+  final String lastSyncErrorKind;
   final List<InboxItem> items;
+
+  bool get isGithubAuthError {
+    if (lastSyncError.isEmpty) return false;
+    if (lastSyncErrorKind == 'github_auth_401' ||
+        lastSyncErrorKind == 'github_auth_missing') {
+      return true;
+    }
+    return RegExp(
+      r'401|unauthorized|bad credentials|token|authentication failed',
+      caseSensitive: false,
+    ).hasMatch(lastSyncError);
+  }
   final List<CliModelOption> availableModels;
   final List<String> availableAgents;
 }

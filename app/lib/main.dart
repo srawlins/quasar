@@ -808,7 +808,7 @@ class _QuasarHomeShellState extends State<QuasarHomeShell> {
     summaryCtrl.dispose();
   }
 
-  Future<void> _showGithubTokenDialog() async {
+  Future<void> _showGithubTokenDialog({String? reason}) async {
     final TextEditingController ctrl = TextEditingController();
     final String? tok = await showDialog<String>(
       context: context,
@@ -820,13 +820,29 @@ class _QuasarHomeShellState extends State<QuasarHomeShell> {
         ),
         content: SizedBox(
           width: 480,
-          child: TextField(
-            controller: ctrl,
-            obscureText: true,
-            decoration: const InputDecoration(
-              labelText: 'ghp_... or github_pat_...',
-              border: OutlineInputBorder(),
-            ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              if (reason != null && reason.isNotEmpty) ...<Widget>[
+                Text(
+                  '⚠️ $reason',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: Color(0xFFE3B341),
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+              TextField(
+                controller: ctrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'ghp_... or github_pat_...',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
           ),
         ),
         actions: <Widget>[
@@ -846,6 +862,11 @@ class _QuasarHomeShellState extends State<QuasarHomeShell> {
       try {
         final String login = await _api.saveGithubToken(tok);
         _showSnack('✅ Connected GitHub account @$login');
+        if (_state?.inbox.lastSyncError.isNotEmpty ?? false) {
+          try {
+            await _api.syncInbox();
+          } catch (_) {}
+        }
         await _refreshState(silent: true);
       } catch (e) {
         _showSnack('GitHub token check failed: $e', isError: true);
@@ -1779,6 +1800,9 @@ class _QuasarHomeShellState extends State<QuasarHomeShell> {
         _state?.inbox ?? InboxPayload.fromJson(const <String, dynamic>{});
     return InboxView(
       inbox: inbox,
+      onConfigureGithubToken: () => _showGithubTokenDialog(
+        reason: inbox.isGithubAuthError ? inbox.lastSyncError : null,
+      ),
       onSyncNow: () async {
         try {
           _showSnack('🔄 Syncing GitHub PR queue (0 tokens)...');
@@ -1786,7 +1810,14 @@ class _QuasarHomeShellState extends State<QuasarHomeShell> {
           await _refreshState(silent: true);
           _showSnack('📥 GitHub PR Inbox synced!');
         } catch (e) {
-          _showSnack('$e', isError: true);
+          final String err = '$e';
+          _showSnack(err, isError: true);
+          if (RegExp(
+            r'401|unauthorized|bad credentials|token|authentication failed',
+            caseSensitive: false,
+          ).hasMatch(err)) {
+            await _showGithubTokenDialog(reason: err);
+          }
         }
       },
       onToggleDaemon: (bool enable) async {

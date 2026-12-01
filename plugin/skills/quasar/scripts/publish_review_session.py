@@ -678,34 +678,90 @@ def apply_incremental_merge(
     emitted_non_gh = [t for t in (merged.get("threads") or []) if t.get("kind") != "github_existing"]
     emitted_by_id = {str(t.get("id")): t for t in emitted_non_gh if t.get("id")}
 
+    resolved_notes: List[str] = []
+    resolved_count = 0
+
+    def _apply_resolved_in_delta(prior_t: Dict[str, Any], upd_entry: Dict[str, Any], t_base: Dict[str, Any]) -> Dict[str, Any]:
+        nonlocal resolved_count
+        resolved_count += 1
+        res_note = str(upd_entry.get("resolutionNote") or "Addressed in latest commit").strip()
+        resolved_notes.append(
+            f"✅ Resolved in `{to_short}`: {prior_t.get('title') or prior_t.get('path')} — {res_note}"
+        )
+        t_out = dict(t_base)
+        t_out["stagedForGithub"] = False
+        t_out["resolvedInDelta"] = True
+        t_out["resolutionNote"] = res_note
+        t_out.pop("restagedByUser", None)
+        if prior_t.get("status") == "staged" or prior_t.get("stagedForGithub") or prior_t.get("kind") == "user_staged":
+            t_out["status"] = "candidate"
+            t_out["unstagedByUser"] = True
+            old_title = str(t_out.get("title") or "Comment")
+            if not old_title.startswith("[✅"):
+                t_out["title"] = f"[✅ Resolved in {to_short}?] {old_title}"
+            t_out["whyItMatters"] = f"{res_note} — {t_out.get('whyItMatters') or ''}".strip(" —")
+        else:
+            t_out["status"] = "dismissed"
+        return t_out
+
     final_carried_untouched: List[Dict[str, Any]] = []
     for ut in carried_untouched:
         uid = str(ut.get("id") or "")
-        if uid and uid in emitted_by_id:
+        upd_u = updates_by_id.get(uid) or {}
+        act_u = str(upd_u.get("action") or "").strip().lower()
+        if act_u in ("resolved", "fixed", "drop"):
+            emitted_by_id.pop(uid, None)
+            final_carried_untouched.append(_apply_resolved_in_delta(ut, upd_u, ut))
+        elif uid and uid in emitted_by_id:
             # Keep user status (staged / dismissed) if the LLM re-emitted an untouched thread
             em = dict(emitted_by_id.pop(uid))
             if ut.get("status") in ("staged", "dismissed", "fixed"):
                 em["status"] = ut["status"]
+            if ut.get("unstagedByUser"):
+                em["unstagedByUser"] = True
+                em["stagedForGithub"] = False
+            if ut.get("resolvedInDelta"):
+                em["resolvedInDelta"] = True
+                em["stagedForGithub"] = False
+                if not ut.get("restagedByUser"):
+                    em["status"] = "candidate"
+                    em["unstagedByUser"] = True
             final_carried_untouched.append(em)
         else:
             final_carried_untouched.append(ut)
 
     reconciled_touched: List[Dict[str, Any]] = []
-    resolved_notes: List[str] = []
-    resolved_count = 0
 
     for pt in prior_touched:
         pid = str(pt.get("id") or "")
+        upd = updates_by_id.get(pid) or {}
+        default_act = "resolved" if pt.get("revertedFromPr") else "keep"
+        action = str(upd.get("action") or default_act).strip().lower()
+
+        if action in ("resolved", "fixed", "drop"):
+            emitted_by_id.pop(pid, None)
+            t_copy = dict(pt)
+            t_copy.pop("remappedStartLine", None)
+            t_copy.pop("remappedEndLine", None)
+            t_copy.pop("targetLinesModifiedInDelta", None)
+            t_copy.pop("revertedFromPr", None)
+            remapped_s = int(upd.get("startLine") or pt.get("remappedStartLine") or pt.get("startLine") or 1)
+            remapped_e = int(upd.get("endLine") or pt.get("remappedEndLine") or remapped_s)
+            t_copy["startLine"] = remapped_s
+            t_copy["endLine"] = max(remapped_s, remapped_e)
+            reconciled_touched.append(_apply_resolved_in_delta(pt, upd, t_copy))
+            continue
+
         if pid and pid in emitted_by_id:
             em = dict(emitted_by_id.pop(pid))
             if pt.get("status") in ("staged", "dismissed", "fixed"):
                 em["status"] = pt["status"]
+            if pt.get("unstagedByUser"):
+                em["unstagedByUser"] = True
+                em["stagedForGithub"] = False
             reconciled_touched.append(em)
             continue
 
-        upd = updates_by_id.get(pid) or {}
-        default_act = "resolved" if pt.get("revertedFromPr") else "keep"
-        action = str(upd.get("action") or default_act).strip().lower()
         t_copy = dict(pt)
         t_copy.pop("remappedStartLine", None)
         t_copy.pop("remappedEndLine", None)
@@ -717,33 +773,16 @@ def apply_incremental_merge(
         t_copy["startLine"] = remapped_s
         t_copy["endLine"] = max(remapped_s, remapped_e)
 
-        if action in ("resolved", "fixed", "drop"):
-            resolved_count += 1
-            res_note = str(upd.get("resolutionNote") or "Addressed in latest commit").strip()
-            resolved_notes.append(
-                f"✅ Resolved in `{to_short}`: {pt.get('title') or pt.get('path')} — {res_note}"
-            )
-            if pt.get("status") == "staged" or pt.get("kind") == "user_staged":
-                t_copy["status"] = "candidate"
-                old_title = str(t_copy.get("title") or "Comment")
-                if not old_title.startswith("[✅"):
-                    t_copy["title"] = f"[✅ Resolved in {to_short}?] {old_title}"
-                t_copy["whyItMatters"] = f"{res_note} — {t_copy.get('whyItMatters') or ''}".strip(" —")
-                reconciled_touched.append(t_copy)
-            else:
-                t_copy["status"] = "dismissed"
-                reconciled_touched.append(t_copy)
-        else:
-            if upd.get("draftComment"):
-                t_copy["draftComment"] = str(upd["draftComment"])
-                msgs = list(t_copy.get("messages") or [])
-                if msgs and t_copy.get("createdBy") != "user":
-                    msgs[0] = dict(msgs[0])
-                    msgs[0]["body"] = t_copy["draftComment"]
-                    t_copy["messages"] = msgs
-            if upd.get("title"):
-                t_copy["title"] = str(upd["title"])
-            reconciled_touched.append(t_copy)
+        if upd.get("draftComment"):
+            t_copy["draftComment"] = str(upd["draftComment"])
+            msgs = list(t_copy.get("messages") or [])
+            if msgs and t_copy.get("createdBy") != "user":
+                msgs[0] = dict(msgs[0])
+                msgs[0]["body"] = t_copy["draftComment"]
+                t_copy["messages"] = msgs
+        if upd.get("title"):
+            t_copy["title"] = str(upd["title"])
+        reconciled_touched.append(t_copy)
 
     existing_loc_sigs = {
         (
